@@ -17,6 +17,17 @@ import (
 const (
 	hostLookupLimit = rate.Limit(10)
 	hostLookupBurst = 60
+
+	// maxMessagesPerSecond limits a client with a session. Its streams send a
+	// message for every packet they receive, so this is about 1.7 MB/s.
+	maxMessagesPerSecond = 1000
+
+	// maxMessagesWithoutSession limits a client that has no session yet, and only
+	// needs a few messages to get one.
+	maxMessagesWithoutSession = 100
+
+	// maxBytesPerSecond limits what any client sends.
+	maxBytesPerSecond = 10 * 1024 * 1024
 )
 
 // recoverAcceptIterationPanic recovers from any panic in an accept-loop
@@ -677,11 +688,6 @@ func (s *Server) waitForConnectionRateLimit(conn net.Conn) error {
 // connectionRateLimitDelay returns how long the connection must wait before its
 // next message, or 0 if it is within the per-second limits.
 func (s *Server) connectionRateLimitDelay(conn net.Conn) time.Duration {
-	const (
-		maxMessagesPerSecond = 100              // Maximum 100 messages/second per connection (conservative for security)
-		maxBytesPerSecond    = 10 * 1024 * 1024 // Maximum 10 MB/second per connection
-	)
-
 	state := s.getOrCreateConnectionState(conn)
 
 	s.connMutex.Lock()
@@ -689,10 +695,24 @@ func (s *Server) connectionRateLimitDelay(conn net.Conn) time.Duration {
 
 	now := time.Now()
 	s.resetCountersIfNeeded(state, now)
-	if state.messageCount < maxMessagesPerSecond && state.bytesRead < maxBytesPerSecond {
+	maxMessages := maxMessagesWithoutSession
+	if state.hasSession {
+		maxMessages = maxMessagesPerSecond
+	}
+	if state.messageCount < maxMessages && state.bytesRead < maxBytesPerSecond {
 		return 0
 	}
 	return state.lastResetTime.Add(time.Second).Sub(now)
+}
+
+// allowSessionMessageRate raises the message limit of a connection that has a
+// session now.
+func (s *Server) allowSessionMessageRate(conn net.Conn) {
+	state := s.getOrCreateConnectionState(conn)
+
+	s.connMutex.Lock()
+	defer s.connMutex.Unlock()
+	state.hasSession = true
 }
 
 // getOrCreateConnectionState retrieves or creates connection state.
@@ -838,6 +858,7 @@ func (s *Server) handleNewSessionTracking(msg *Message, sessionPtr **Session, co
 		// Capture the session value to avoid data race with handleDestroySession
 		// which can nil out *sessionPtr from another connection's goroutine.
 		session := *sessionPtr
+		s.allowSessionMessageRate(conn)
 
 		s.mu.Lock()
 		s.sessionConns[session.ID()] = conn
