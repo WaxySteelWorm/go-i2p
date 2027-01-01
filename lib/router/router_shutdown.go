@@ -113,15 +113,31 @@ func (r *Router) cancelRouterContext() {
 }
 
 // awaitStartupEnd blocks until the mainloop starts no further subsystems, or
-// until ctx ends.
-func awaitStartupEnd(ctx context.Context, startupDone <-chan struct{}) {
+// until ctx ends. It reports whether the start is over.
+func awaitStartupEnd(ctx context.Context, startupDone <-chan struct{}) bool {
 	if startupDone == nil {
-		return
+		return true
 	}
 	select {
 	case <-startupDone:
+		return true
 	case <-ctx.Done():
 	}
+	select {
+	case <-startupDone:
+		return true
+	default:
+		return false
+	}
+}
+
+// stopAfterStartup stops a run once its start, which still hangs, is over.
+// Before that it could start more subsystems.
+func (r *Router) stopAfterStartup(startupDone <-chan struct{}, runEnded chan struct{}) {
+	<-startupDone
+	r.stopAllSubsystems()
+	r.signalStopped()
+	r.joinRun(runEnded)
 }
 
 // joinRun waits for the goroutines of the run and then closes ended.
@@ -181,7 +197,8 @@ func (r *Router) Stop() {
 // StopWithContext initiates router shutdown like Stop, but respects the
 // provided context for cancellation. If the context is cancelled before
 // all goroutines finish, the method returns the context error. This allows
-// HardStop to bound the time spent waiting for graceful shutdown.
+// HardStop to bound the time spent waiting for graceful shutdown. If the router
+// is still starting by then, it is stopped in the background once it has started.
 func (r *Router) StopWithContext(ctx context.Context) error {
 	log.WithFields(logger.Fields{
 		"at":     "(Router) Stop",
@@ -200,7 +217,10 @@ func (r *Router) StopWithContext(ctx context.Context) error {
 	r.runMux.Unlock()
 
 	r.cancelRouterContext()
-	awaitStartupEnd(ctx, startupDone)
+	if !awaitStartupEnd(ctx, startupDone) {
+		go r.stopAfterStartup(startupDone, runEnded)
+		return ctx.Err()
+	}
 	r.stopAllSubsystems()
 
 	// Signal before the join for the same reason as Stop(): the supervisor can

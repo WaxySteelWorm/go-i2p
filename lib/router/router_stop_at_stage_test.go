@@ -37,16 +37,21 @@ var startStages = []string{
 	"starting NetDB service watchdog",
 }
 
-// stageWatcher is a log output that closes reached when stage is logged.
+// stageWatcher is a log output that calls then and closes reached when stage is
+// logged. The start goes on afterwards.
 type stageWatcher struct {
 	stage   string
+	then    func()
 	reached chan struct{}
 	once    sync.Once
 }
 
 func (w *stageWatcher) Write(line []byte) (int, error) {
 	if bytes.Contains(line, []byte(w.stage)) {
-		w.once.Do(func() { close(w.reached) })
+		w.once.Do(func() {
+			w.then()
+			close(w.reached)
+		})
 	}
 	return len(line), nil
 }
@@ -54,8 +59,13 @@ func (w *stageWatcher) Write(line []byte) (int, error) {
 // watchStage returns a channel that is closed when the router logs stage.
 func watchStage(t *testing.T, stage string) <-chan struct{} {
 	t.Helper()
+	return atStage(t, stage, func() {})
+}
+
+func atStage(t *testing.T, stage string, then func()) <-chan struct{} {
+	t.Helper()
 	level := log.GetLevel()
-	w := &stageWatcher{stage: stage, reached: make(chan struct{})}
+	w := &stageWatcher{stage: stage, then: then, reached: make(chan struct{})}
 	log.SetOutput(w)
 	log.SetLevel(logger.DebugLevel)
 	t.Cleanup(func() {
@@ -224,21 +234,41 @@ func TestRouterClose_RightAfterStopped(t *testing.T) {
 	}
 }
 
-// A bounded stop must stay bounded while a start step hangs.
-func TestRouterStopWithContext_BoundedDuringStart(t *testing.T) {
-	r := stoppedTestRouter()
-	r.startupDone = make(chan struct{}) // never closed
+// A bounded stop must stay bounded while a start step hangs, and what the start
+// adds after that step must not stay alive.
+func TestRouterStopWithContext_StartStepHangs(t *testing.T) {
+	before := settledGoroutines(0)
+	r := newStageTestRouter(t)
+	release := make(chan struct{})
+	hanging := make(chan struct{})
+	atStage(t, "step 3: initializing message router", func() {
+		log.SetLevel(logger.PanicLevel) // others must not wait for this message
+		close(hanging)
+		<-release
+	})
+	started := make(chan error, 1)
+	go func() { started <- r.Start() }()
+	<-hanging
 
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
-	ended := make(chan struct{})
-	go func() {
-		defer close(ended)
-		_ = r.StopWithContext(ctx)
-	}()
+	stopped := make(chan error, 1)
+	go func() { stopped <- r.StopWithContext(ctx) }()
 	select {
-	case <-ended:
+	case err := <-stopped:
+		assert.ErrorIs(t, err, context.DeadlineExceeded)
 	case <-time.After(10 * time.Second):
 		assert.Fail(t, "StopWithContext ignores its context")
 	}
+	select {
+	case <-r.Stopped():
+		assert.Fail(t, "reported as stopped while it is still starting")
+	default:
+	}
+
+	close(release)
+	assert.ErrorIs(t, requireStartResult(t, started), ErrStartInterrupted)
+	assert.NoError(t, r.Close())
+	assertPortsReleased(t, r, nil)
+	assert.LessOrEqual(t, settledGoroutines(before), before, "goroutines left behind")
 }
