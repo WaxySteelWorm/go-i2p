@@ -2,6 +2,7 @@ package transport
 
 import (
 	"context"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -103,6 +104,9 @@ type SessionCore struct {
 	// Per-session inbound I2NP rate limiter, counted in tunnel messages.
 	// Protects against message-flood DoS from a single peer.
 	inboundLimiter *rate.Limiter
+	// Only used by the receive worker.
+	heldSince time.Time // zero unless the peer is over its limit
+	turnCost  int       // cost of the messages since others last got the core
 
 	// Logging: pointer to a pre-formatted logger entry with component/remote_addr fields.
 	logger *logger.Entry
@@ -319,10 +323,36 @@ func (sc *SessionCore) WaitGroup() *sync.WaitGroup {
 	return &sc.wg
 }
 
-// WaitInbound holds back a receive worker until the peer may deliver msg. It
-// returns an error if the session closes first.
+// WaitInbound holds back the receive worker until the peer may deliver msg. It
+// returns an error if the session closes first, or ErrInboundFlood if the peer
+// has been over its limit for too long.
 func (sc *SessionCore) WaitInbound(msg i2np.Message) error {
-	return sc.inboundLimiter.WaitN(sc.ctx, inboundCost(msg))
+	cost := inboundCost(msg)
+	sc.takeTurn(cost)
+	now := time.Now()
+	if sc.inboundLimiter.TokensAt(now) >= float64(sc.inboundLimiter.Burst())/2 {
+		sc.heldSince = time.Time{}
+	}
+	if sc.inboundLimiter.AllowN(now, cost) {
+		return nil
+	}
+	if sc.heldSince.IsZero() {
+		sc.heldSince = now
+	}
+	if now.Sub(sc.heldSince) > maxInboundHold {
+		return ErrInboundFlood
+	}
+	return sc.inboundLimiter.WaitN(sc.ctx, cost)
+}
+
+// takeTurn lets other sessions run after every expensive message or some tunnel
+// messages. A busy peer would otherwise keep the core for 10 ms at a time.
+func (sc *SessionCore) takeTurn(cost int) {
+	sc.turnCost += cost
+	if sc.turnCost >= inboundCostOther {
+		sc.turnCost = 0
+		runtime.Gosched()
+	}
 }
 
 // inboundCost is how many tunnel messages msg counts for.

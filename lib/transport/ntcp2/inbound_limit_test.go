@@ -3,8 +3,10 @@ package ntcp2
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/go-i2p/go-i2p/lib/transport"
 	"github.com/go-i2p/logger"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -46,4 +48,26 @@ func TestSession_BusyPeerCanTerminate(t *testing.T) {
 		require.NoError(t, err, "message %d", id+1)
 	}
 	waitUntil(t, 5*time.Second, "the socket to be closed", conn.isClosed)
+}
+
+// TestSession_FloodingPeerIsClosed verifies that a peer that never slows down
+// loses its session.
+func TestSession_FloodingPeerIsClosed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		frame := SerializeBlocks(i2npBlockWithID(t, 1, "flood"))
+		conn := newFrameSource()
+		for range 20000 { // 76 seconds' worth
+			conn.queue(frame)
+		}
+		start := time.Now()
+		session := NewNTCP2Session(conn, t.Context(), logger.WithField("test", t.Name()))
+		var err error
+		for err == nil {
+			_, err = session.ReadNextI2NP()
+		}
+		assert.ErrorIs(t, err, transport.ErrInboundFlood)
+		assert.Greater(t, time.Since(start), 50*time.Second)
+		synctest.Wait()
+		assert.True(t, conn.isClosed())
+	})
 }
