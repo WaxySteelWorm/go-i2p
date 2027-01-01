@@ -19,7 +19,8 @@ import (
 //
 //   - a transport-wide cap on concurrent in-flight handshakes, so a flood from
 //     many sources cannot exhaust the router, and
-//   - a per-source cap, so a single host cannot consume the whole budget.
+//   - a per-source cap, so a single host cannot consume the whole budget. It
+//     applies once half of the budget is in use.
 //
 // Both are checked in the accept loop, before a handshake goroutine is spawned,
 // and the reservation is released when that goroutine finishes. Refused
@@ -86,15 +87,19 @@ func (a *handshakeAdmission) admit(addr net.Addr, global, perSource int64) (rele
 	// limit, backs its reservation straight back out, and refuses. Concurrent
 	// admits may transiently overshoot the counter, but never admit more than
 	// global handshakes.
-	if a.inFlight.Add(1) > global && global > 0 {
+	inFlight := a.inFlight.Add(1)
+	if inFlight > global && global > 0 {
 		a.inFlight.Add(-1)
 		return noopRelease, errAdmissionGlobalFull
 	}
 
 	key := handshakeSourceKey(addr)
 	if perSource > 0 && key != "" {
+		// Routers can share an address. They may go over their share while half of
+		// the budget is still free for everybody else.
+		scarce := global <= 0 || inFlight > global/2
 		a.mu.Lock()
-		if int64(a.bySource[key])+1 > perSource {
+		if scarce && int64(a.bySource[key])+1 > perSource {
 			a.mu.Unlock()
 			a.inFlight.Add(-1)
 			return noopRelease, errAdmissionSourceFull
@@ -151,6 +156,9 @@ func noopRelease() {}
 // underlying TCP address first. Addresses that expose no IP (a pipe or a mock
 // listener) fall back to the full address string, which keeps a single test
 // fixture sharing one key rather than accidentally splitting into many.
+//
+// Private and loopback addresses have no key and so no per-source limit. They
+// can be a local proxy or a container gateway that hides every remote peer.
 func handshakeSourceKey(addr net.Addr) string {
 	for addr != nil {
 		// Unwrap the layers go-noise puts between the socket and the transport:
@@ -165,7 +173,7 @@ func handshakeSourceKey(addr net.Addr) string {
 			continue
 		}
 		if tcp, ok := addr.(*net.TCPAddr); ok {
-			if tcp.IP == nil {
+			if tcp.IP == nil || tcp.IP.IsPrivate() || tcp.IP.IsLoopback() {
 				return ""
 			}
 			return tcp.IP.String()
