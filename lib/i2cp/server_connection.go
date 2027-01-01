@@ -678,7 +678,7 @@ func (s *Server) waitForConnectionRateLimit(conn net.Conn) error {
 // next message, or 0 if it is within the per-second limits.
 func (s *Server) connectionRateLimitDelay(conn net.Conn) time.Duration {
 	const (
-		maxMessagesPerSecond = 100              // Maximum 100 messages/second per connection (conservative for security)
+		maxMessagesPerSecond = 200              // Streams send a message for every packet they receive, so this is about 340 KB/s
 		maxBytesPerSecond    = 10 * 1024 * 1024 // Maximum 10 MB/second per connection
 	)
 

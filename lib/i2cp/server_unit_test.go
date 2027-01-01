@@ -242,7 +242,7 @@ func TestServerMessageBurst(t *testing.T) {
 	server := newTestI2CPServer(t, "localhost:0")
 	conn := startServerAndConnect(t, server)
 
-	const messages = 150
+	const messages = 300
 	request, err := (&Message{Type: MessageTypeGetBandwidthLimits}).MarshalBinary()
 	require.NoError(t, err)
 
@@ -255,6 +255,9 @@ func TestServerMessageBurst(t *testing.T) {
 		response, err := ReadMessage(context.Background(), conn, 5*time.Second)
 		require.NoError(t, err, "message %d of the burst was not answered", i+1)
 		require.Equal(t, uint8(MessageTypeBandwidthLimits), response.Type)
+		if i+1 == 200 {
+			assert.Less(t, time.Since(start), 900*time.Millisecond, "messages within the per-second limit must not wait")
+		}
 	}
 	assert.GreaterOrEqual(t, time.Since(start), 900*time.Millisecond, "messages over the per-second limit must be delayed")
 }
