@@ -242,7 +242,7 @@ func TestServerMessageBurst(t *testing.T) {
 	server := newTestI2CPServer(t, "localhost:0")
 	conn := startServerAndConnect(t, server)
 
-	const messages = 150
+	const messages = 300
 	request, err := (&Message{Type: MessageTypeGetBandwidthLimits}).MarshalBinary()
 	require.NoError(t, err)
 
@@ -255,37 +255,11 @@ func TestServerMessageBurst(t *testing.T) {
 		response, err := ReadMessage(context.Background(), conn, 5*time.Second)
 		require.NoError(t, err, "message %d of the burst was not answered", i+1)
 		require.Equal(t, uint8(MessageTypeBandwidthLimits), response.Type)
+		if i+1 == 200 {
+			assert.Less(t, time.Since(start), 900*time.Millisecond, "messages within the per-second limit must not wait")
+		}
 	}
 	assert.GreaterOrEqual(t, time.Since(start), 900*time.Millisecond, "messages over the per-second limit must be delayed")
-}
-
-// TestServerMessageLimitWithSession verifies that a client may send more messages
-// per second once it has a session, but not without limit.
-func TestServerMessageLimitWithSession(t *testing.T) {
-	server := newTestI2CPServer(t, "")
-	require.NoError(t, server.Start(), "Start() error")
-	t.Cleanup(func() { server.Stop() })
-	client, conn := net.Pipe()
-	t.Cleanup(func() { client.Close(); conn.Close() })
-
-	limited := func(messages int) bool {
-		state := server.getOrCreateConnectionState(conn)
-		state.messageCount = messages
-		state.lastResetTime = time.Now().Add(time.Hour) // no reset during the test
-		return server.connectionRateLimitDelay(conn) > 0
-	}
-
-	assert.True(t, limited(maxMessagesWithoutSession), "a client without a session has the lower limit")
-	assert.False(t, limited(maxMessagesWithoutSession-1))
-
-	var session *Session
-	processed := make(chan bool, 1)
-	go func() { processed <- server.processOneMessage(conn, &session) }()
-	createSessionOnConn(t, client)
-	require.True(t, <-processed)
-
-	assert.False(t, limited(maxMessagesPerSecond-1), "a client with a session has the higher limit")
-	assert.True(t, limited(maxMessagesPerSecond), "a client with a session is limited too")
 }
 
 func TestServerHandleCreateLeaseSet(t *testing.T) {

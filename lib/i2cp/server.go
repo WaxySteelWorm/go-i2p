@@ -130,7 +130,6 @@ type connectionState struct {
 	lastResetTime     time.Time // L-NEW-4: tracks when counters were last zeroed (wall-clock epoch)
 	messageCount      int
 	bytesRead         uint64
-	hasSession        bool
 	hostLookupLimiter *rate.Limiter
 	authenticated     atomic.Bool // true if this connection has been authenticated (or auth not required)
 }
