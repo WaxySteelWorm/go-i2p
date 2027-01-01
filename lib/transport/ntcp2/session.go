@@ -427,28 +427,62 @@ func (s *NTCP2Session) discardRemainingMessages() {
 	s.SessionCore.DiscardRemaining()
 }
 
-// processSendQueueMessage processes a single I2NP message from the send queue.
+// maxCombinedFrame limits the frames made of several messages to two tunnel
+// messages. A peer has to receive a whole frame before it can use the first
+// message, so larger frames arrive later on slow links and after packet loss.
+const maxCombinedFrame = 2 * tunnelDataBlockSize
+
+// tunnelDataBlockSize is the size of the most common block, a tunnel message.
+const tunnelDataBlockSize = blockHeaderSize + i2np.ShortI2NPHeaderSize + 4 + i2np.TunnelDataPayloadSize
+
+// processSendQueueMessage sends msg, together with messages that already wait in
+// the send queue. It never waits for more.
 // Returns false if an error occurred and the worker should stop, true otherwise.
 func (s *NTCP2Session) processSendQueueMessage(msg i2np.Message, nextMetaAt *time.Time) bool {
-	newSize := s.AddToSendQueueSize(-1)
-	s.Logger().WithFields(map[string]interface{}{
-		"message_type":       msg.Type(),
-		"remaining_in_queue": newSize,
-	}).Debug("Processing message from send queue")
+	var frame []byte
+	messages := 0
+	for ; msg != nil; msg = s.nextWaitingMessage(len(frame)) {
+		newSize := s.AddToSendQueueSize(-1)
+		s.Logger().WithFields(map[string]interface{}{
+			"message_type":       msg.Type(),
+			"remaining_in_queue": newSize,
+		}).Debug("Processing message from send queue")
 
-	framedData, err := s.frameMessage(msg)
-	if err != nil {
-		return false
+		block, err := s.frameMessage(msg)
+		if err != nil {
+			s.writeFramedData(frame, messages, nextMetaAt)
+			return false
+		}
+		if block == nil {
+			// frameMessage dropped an oversized message rather than fragmenting
+			// it across frames; keep going with the next message.
+			continue
+		}
+		if messages > 0 && len(frame)+len(block) > maxCombinedFrame {
+			return s.writeFramedData(frame, messages, nextMetaAt) && s.writeFramedData(block, 1, nextMetaAt)
+		}
+		if messages == 0 {
+			frame = block
+		} else {
+			frame = append(frame, block...)
+		}
+		messages++
 	}
-	if framedData == nil {
-		// frameMessage dropped an oversized message rather than fragmenting
-		// it across frames; keep the worker running with the next message.
-		return true
+	return s.writeFramedData(frame, messages, nextMetaAt)
+}
+
+// nextWaitingMessage takes a message from the send queue if one waits there and a
+// frame of the given size has room for another tunnel message.
+func (s *NTCP2Session) nextWaitingMessage(frameSize int) i2np.Message {
+	if frameSize+tunnelDataBlockSize > maxCombinedFrame {
+		return nil
 	}
-
-	framedData = s.attachDateTimeMetadataIfDue(framedData, nextMetaAt)
-
-	return s.writeFramedData(framedData)
+	select {
+	case msg := <-s.SendQueue():
+		return msg
+	default:
+		return nil
+	}
 }
 
 // attachDateTimeMetadataIfDue prepends the periodic DateTime block (type 0) to
@@ -581,9 +615,14 @@ func (s *NTCP2Session) logOversizedMessageDrop(msg i2np.Message, framedSize int)
 	}).Warn("Outbound NTCP2 message exceeds one ChaChaPoly frame; dropping rather than fragmenting (ntcp2.rst:1626-1628)")
 }
 
-// writeFramedData writes framed data to the connection.
+// writeFramedData writes the blocks of the given number of messages to the
+// connection as one frame. Without messages it does nothing.
 // Returns false if an error occurred, true if write succeeded.
-func (s *NTCP2Session) writeFramedData(framedData []byte) bool {
+func (s *NTCP2Session) writeFramedData(framedData []byte, messages int, nextMetaAt *time.Time) bool {
+	if messages == 0 {
+		return true
+	}
+	framedData = s.attachDateTimeMetadataIfDue(framedData, nextMetaAt)
 	// Check if conn has been detached.
 	s.connMu.Lock()
 	conn := s.conn
@@ -603,7 +642,9 @@ func (s *NTCP2Session) writeFramedData(framedData []byte) bool {
 	s.Logger().WithField("bytes_written", bytesWritten).Debug("Message written successfully")
 
 	// Track message count for the replacement threshold
-	s.checkRekey(s.rekeyState.recordSent())
+	for range messages {
+		s.checkRekey(s.rekeyState.recordSent())
+	}
 
 	return true
 }
