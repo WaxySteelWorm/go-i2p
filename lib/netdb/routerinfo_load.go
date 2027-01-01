@@ -24,13 +24,7 @@ const (
 	routerInfosToStart = 500
 
 	// routerInfoLoadWorkers is how many files are read at a time until then.
-	routerInfoLoadWorkers = 8
-
-	// routerInfosNearTarget is how many of the files closest to a target are read
-	// when floodfills are selected during the load. About a third of all routers
-	// are floodfills. Many selections run at the start, so more would keep a slow
-	// disk busy and delay the first tunnels.
-	routerInfosNearTarget = 32
+	routerInfoLoadWorkers = 4
 )
 
 type routerInfoFile struct {
@@ -57,11 +51,7 @@ func newRouterInfoLoad(ctx context.Context, files []routerInfoFile) *routerInfoL
 // routerInfosToStart usable ones are loaded and leaves the rest to the background.
 func (db *StdNetDB) loadExistingRouterInfos() error {
 	log.WithField("path", db.Path()).Info("Loading existing RouterInfos from NetDB")
-	files := db.listRouterInfoFiles()
-	// In a random order: the first ones should come from the whole network and
-	// differ between routers that start from the same files.
-	rand.Shuffle(len(files), func(i, j int) { files[i], files[j] = files[j], files[i] })
-	db.loadRouterInfoFiles(files)
+	db.loadRouterInfoFiles(db.listRouterInfoFiles())
 	return nil
 }
 
@@ -69,7 +59,10 @@ func (db *StdNetDB) loadExistingRouterInfos() error {
 // the rest in the background, one at a time to leave room for the first tunnels.
 func (db *StdNetDB) loadRouterInfoFiles(files []routerInfoFile) {
 	load := newRouterInfoLoad(context.Background(), files)
-	db.riLoad.Store(load)
+	if running := db.riLoad.Swap(load); running != nil {
+		running.cancel()
+		<-running.done
+	}
 	read := db.readRouterInfoFiles(load.ctx, files, routerInfoLoadWorkers, routerInfosToStart)
 	go func() {
 		defer close(load.done)
@@ -84,7 +77,9 @@ func (db *StdNetDB) loadRouterInfoFiles(files []routerInfoFile) {
 }
 
 // listRouterInfoFiles returns the RouterInfo files of the root directory, where
-// some implementations store them, and of the skiplist directories.
+// some implementations store them, and of the skiplist directories. The order is
+// random: the RouterInfos a router starts with should come from the whole network
+// and differ from start to start.
 func (db *StdNetDB) listRouterInfoFiles() (files []routerInfoFile) {
 	dirs := []string{db.Path()}
 	for _, c := range base64.I2PEncodeAlphabet {
@@ -111,6 +106,7 @@ func (db *StdNetDB) listRouterInfoFiles() (files []routerInfoFile) {
 			files = append(files, routerInfoFile{path: path, hash: hash})
 		}
 	}
+	rand.Shuffle(len(files), func(i, j int) { files[i], files[j] = files[j], files[i] })
 	return files
 }
 
@@ -175,28 +171,34 @@ func (db *StdNetDB) loadStoredRouterInfo(hash common.Hash) {
 	}
 }
 
-// loadRouterInfosNear reads the files of the routers closest to target if the load
-// is still running. The closest floodfills would otherwise be missing.
-func (db *StdNetDB) loadRouterInfosNear(target common.Hash) {
+// loadRouterInfosNear reads the files closest to target until count of them are
+// floodfills, if the load is still running. A selection then finds the same ones as
+// with all files loaded.
+func (db *StdNetDB) loadRouterInfosNear(target common.Hash, count int) {
 	load := db.riLoad.Load()
 	if load == nil {
 		return
 	}
 	getHash := func(file routerInfoFile) common.Hash { return file.hash }
-	nearest := selectClosestByDistance(load.files, getHash, target, routerInfosNearTarget)
-	db.readRouterInfoFiles(load.ctx, nearest, 1, routerInfosNearTarget)
+	for _, file := range selectClosestByDistance(load.files, getHash, target, len(load.files)) {
+		if count <= 0 || load.ctx.Err() != nil {
+			return
+		}
+		db.loadRouterInfoFile(file)
+		if entry, _ := db.riCache.get(file.hash); entry.RouterInfo != nil && IsFloodfillRouter(*entry.RouterInfo) {
+			count--
+		}
+	}
 }
 
 // waitForRouterInfos waits until all RouterInfo files are loaded.
 func (db *StdNetDB) waitForRouterInfos(ctx context.Context) error {
-	load := db.riLoad.Load()
-	if load == nil {
-		return nil
+	for load := db.riLoad.Load(); load != nil; load = db.riLoad.Load() {
+		select {
+		case <-load.done:
+		case <-ctx.Done():
+			return oops.Errorf("stopped while loading RouterInfos: %w", ctx.Err())
+		}
 	}
-	select {
-	case <-load.done:
-		return nil
-	case <-ctx.Done():
-		return oops.Errorf("stopped while loading RouterInfos: %w", ctx.Err())
-	}
+	return nil
 }
