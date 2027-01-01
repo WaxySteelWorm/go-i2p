@@ -56,13 +56,15 @@ func TestSession_FloodingPeerIsClosed(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		frame := SerializeBlocks(i2npBlockWithID(t, 1, "flood"))
 		conn := newFrameSource()
-		for range 20000 { // 76 seconds' worth
+		const messages = 20000   // 76 seconds' worth
+		for range 2 * messages { // never runs empty
 			conn.queue(frame)
 		}
 		start := time.Now()
 		session := NewNTCP2Session(conn, t.Context(), logger.WithField("test", t.Name()))
+		defer session.Close()
 		var err error
-		for err == nil {
+		for i := 0; i < messages && err == nil; i++ {
 			_, err = session.ReadNextI2NP()
 		}
 		assert.ErrorIs(t, err, transport.ErrInboundFlood)

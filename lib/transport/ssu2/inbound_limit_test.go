@@ -43,7 +43,7 @@ func TestSession_FloodingPeerIsClosed(t *testing.T) {
 		s.SessionCore = transport.NewSessionCore(t.Context(), newTestLogger("flood"))
 		start := time.Now()
 		var err error
-		for id := 1; err == nil; id++ {
+		for id := 1; id <= 20000 && err == nil; id++ { // 76 seconds' worth
 			msg := newTestI2NPMessage([]byte("flood"))
 			msg.SetMessageID(id)
 			frame, frameErr := FrameI2NPForSSU2(msg)
