@@ -58,8 +58,9 @@ func (rb *ReseedBootstrap) allowsSingleServer() bool {
 		rb.config.ReseedStrategy != config.ReseedStrategyIntersection
 }
 
-// acceptsSingleServer reports whether the only good answer is used. Every
-// configured server must have been asked, and the answer must hold enough
+// acceptsSingleServer reports whether the only good answer is used. This is the
+// last resort at the end of a round: every other server was asked and has failed
+// or stayed silent until the time limit. The answer must also hold enough
 // RouterInfos to start the router.
 func (rb *ReseedBootstrap) acceptsSingleServer(ctx context.Context, successful, results []ReseedResult) bool {
 	if !rb.allowsSingleServer() || len(successful) != 1 ||
@@ -205,30 +206,32 @@ func (r *reseedRound) open() bool {
 
 // ask contacts up to n servers that were not asked yet, unless enough answered.
 func (r *reseedRound) ask(ctx context.Context, n int) {
-	ctx = httptrace.WithClientTrace(ctx, r.progressTrace())
+	ctx = httptrace.WithClientTrace(ctx, r.connectTrace())
 	for ; n > 0 && r.success < r.minServers && r.asked < len(r.servers); n-- {
 		server := r.servers[r.asked]
 		r.asked++
-		go func() { r.answers <- r.rb.fetchFromSingleServer(ctx, server) }()
+		go func() { r.answers <- r.rb.fetchFromSingleServer(ctx, server, r.signOfLife) }()
 	}
 }
 
-// progressTrace reports each step a server completes, so that a slow network is
-// not mistaken for silent servers.
-func (r *reseedRound) progressTrace() *httptrace.ClientTrace {
+// connectTrace reports each connection step a server completes, so that a slow
+// network is not mistaken for silent servers.
+func (r *reseedRound) connectTrace() *httptrace.ClientTrace {
 	step := func(err error) {
-		if err != nil {
-			return
-		}
-		select {
-		case r.progress <- struct{}{}:
-		default:
+		if err == nil {
+			r.signOfLife()
 		}
 	}
 	return &httptrace.ClientTrace{
-		ConnectDone:          func(_, _ string, err error) { step(err) },
-		TLSHandshakeDone:     func(_ tls.ConnectionState, err error) { step(err) },
-		GotFirstResponseByte: func() { step(nil) },
+		ConnectDone:      func(_, _ string, err error) { step(err) },
+		TLSHandshakeDone: func(_ tls.ConnectionState, err error) { step(err) },
+	}
+}
+
+func (r *reseedRound) signOfLife() {
+	select {
+	case r.progress <- struct{}{}:
+	default:
 	}
 }
 
@@ -239,23 +242,13 @@ func (r *reseedRound) record(result ReseedResult) {
 	}
 }
 
-// onlySecondSourceMissing reports whether every server was asked and one good
-// answer, which may do on its own, is in.
-func (r *reseedRound) onlySecondSourceMissing() bool {
-	return r.asked == len(r.servers) && r.success > 0 && r.rb.allowsSingleServer()
-}
-
-// collect gathers answers until minServers are good, every server has answered,
-// or the wait for a second source is over. A silent server does not hold its slot:
-// more servers are asked when nothing happens for reseedHedgeDelay.
+// collect gathers answers until minServers are good, every server has answered, or
+// the time limit is reached. A silent server does not hold its slot: more servers
+// are asked when nothing happens for reseedHedgeDelay.
 func (r *reseedRound) collect(ctx context.Context) {
 	silence := time.NewTimer(reseedHedgeDelay)
 	defer silence.Stop()
-	var grace <-chan time.Time
 	for r.open() {
-		if grace == nil && r.onlySecondSourceMissing() {
-			grace = time.After(reseedSecondSourceGrace)
-		}
 		select {
 		case result := <-r.answers:
 			r.record(result)
@@ -263,8 +256,6 @@ func (r *reseedRound) collect(ctx context.Context) {
 		case <-r.progress:
 		case <-silence.C:
 			r.ask(ctx, maxConcurrentReseedServers)
-		case <-grace:
-			return
 		case <-ctx.Done():
 			return
 		}
@@ -296,14 +287,15 @@ func (rb *ReseedBootstrap) fetchFromServers(ctx context.Context, servers []*conf
 	return round.results
 }
 
-// fetchFromSingleServer fetches RouterInfos from a single reseed server.
+// fetchFromSingleServer fetches RouterInfos from a single reseed server and calls
+// onData, if set, while the answer arrives.
 //
 // The request is bounded by a per-server timeout (reseedRequestTimeout) derived from the
 // passed context, so a slow or unresponsive server is cut off rather than blocking the
 // whole reseed. Because the derived context is also cancelled when the parent context is
 // cancelled (the overall ReseedTimeout, or the early-exit cancel once enough servers
 // succeed), in-flight requests are actually aborted in both cases.
-func (rb *ReseedBootstrap) fetchFromSingleServer(ctx context.Context, server *config.ReseedConfig) ReseedResult {
+func (rb *ReseedBootstrap) fetchFromSingleServer(ctx context.Context, server *config.ReseedConfig, onData func()) ReseedResult {
 	startTime := time.Now()
 
 	log.WithFields(logger.Fields{
@@ -330,6 +322,7 @@ func (rb *ReseedBootstrap) fetchFromSingleServer(ctx context.Context, server *co
 	defer cancel()
 
 	reseeder := reseed.NewReseed()
+	reseeder.OnData = onData
 	routerInfos, err := reseeder.SingleReseedWithContext(reseedCtx, server.URL)
 	duration := time.Since(startTime)
 

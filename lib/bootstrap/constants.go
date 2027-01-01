@@ -133,10 +133,6 @@ const (
 	// reseedHedgeDelay is how long the servers asked so far may be silent before
 	// more are asked.
 	reseedHedgeDelay = 2 * time.Second
-
-	// reseedSecondSourceGrace is how long a single good answer waits for a second
-	// one after every server was asked.
-	reseedSecondSourceGrace = 3 * time.Second
 )
 
 // ──────────────────────────────────────────────────────────────────────────────

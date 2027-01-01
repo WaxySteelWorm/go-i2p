@@ -81,6 +81,28 @@ func (f *fakeReseed) addGood(n int) {
 	f.add(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(bundle) })
 }
 
+// addSlowGood adds a server that sends its bundle after delay.
+func (f *fakeReseed) addSlowGood(n int, delay time.Duration) {
+	bundle := f.bundle(n)
+	f.add(func(w http.ResponseWriter, _ *http.Request) {
+		time.Sleep(delay)
+		_, _ = w.Write(bundle)
+	})
+}
+
+// addTrickling adds a server that spreads its bundle over the given time.
+func (f *fakeReseed) addTrickling(n int, over time.Duration) {
+	const parts = 20
+	bundle := f.bundle(n)
+	f.add(func(w http.ResponseWriter, _ *http.Request) {
+		for i := range parts {
+			_, _ = w.Write(bundle[len(bundle)*i/parts : len(bundle)*(i+1)/parts])
+			_ = http.NewResponseController(w).Flush()
+			time.Sleep(over / parts)
+		}
+	})
+}
+
 func (f *fakeReseed) addFailing() {
 	f.add(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) })
 }
@@ -162,6 +184,60 @@ func TestGetPeers_SilentReseedServers(t *testing.T) {
 	peers, err := rb.GetPeers(ctx, 0)
 	require.NoError(t, err)
 	assert.Len(t, peers, 4, "both working servers should be used")
+}
+
+// TestMultiServerReseed_SlowDownload verifies that a slow download counts as a sign
+// of life: no more servers are asked while it runs.
+func TestMultiServerReseed_SlowDownload(t *testing.T) {
+	f := newFakeReseed(t)
+	for range maxConcurrentReseedServers {
+		f.addTrickling(2, 2*reseedHedgeDelay)
+	}
+	f.addFailing()
+	rb := f.bootstrap()
+	for _, server := range f.servers[:maxConcurrentReseedServers] {
+		rb.health.recordSuccess(server.URL, time.Second) // ask the slow ones first
+	}
+	rb.config.MinReseedServers = 1
+
+	peers, err := rb.MultiServerReseed(context.Background(), 0)
+	require.NoError(t, err)
+	assert.NotEmpty(t, peers)
+	assert.Zero(t, f.asked[maxConcurrentReseedServers].Load(), "another server was asked")
+}
+
+// TestGetPeers_SingleReseedServerIsLastResort verifies that one good answer is not
+// used while another server may still give a second one.
+func TestGetPeers_SingleReseedServerIsLastResort(t *testing.T) {
+	tests := []struct {
+		name     string
+		silent   int
+		slowGood bool
+		want     int
+	}{
+		{name: "second server answers late", slowGood: true, want: 4},
+		{name: "others silent until the time limit", silent: 2, want: 2},
+		{name: "time limit before every server was asked", silent: 5 * maxConcurrentReseedServers},
+	}
+	for _, tc := range tests {
+		f := newFakeReseed(t)
+		f.addGood(2)
+		if tc.slowGood {
+			f.addSlowGood(2, 2*reseedHedgeDelay)
+		}
+		for range tc.silent {
+			f.addSilent()
+		}
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithTimeout(context.Background(), 3*reseedHedgeDelay)
+			defer cancel()
+
+			peers, err := f.bootstrap().GetPeers(ctx, 0)
+			assert.Equal(t, tc.want == 0, err != nil, "error: %v", err)
+			assert.Len(t, peers, tc.want)
+		})
+	}
 }
 
 // TestGetPeers_SingleReseedServerNotEnough covers the cases in which one good
