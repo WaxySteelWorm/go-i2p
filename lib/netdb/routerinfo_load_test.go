@@ -3,10 +3,12 @@
 package netdb
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -135,6 +137,11 @@ func TestStop_EndsRouterInfoLoad(t *testing.T) {
 		close(stopped)
 	}()
 	<-load.ctx.Done()
+	select {
+	case <-stopped:
+		t.Error("Stop does not wait for the load")
+	case <-time.After(50 * time.Millisecond):
+	}
 	_, err = writer.Write(content)
 	require.NoError(t, err)
 	require.NoError(t, writer.Close())
@@ -201,24 +208,28 @@ func TestRouterInfoLoad_LeavesRefreshedPeerOut(t *testing.T) {
 	assert.Zero(t, db.Size())
 }
 
-// TestSelectFloodfillRouters_DuringLoad verifies that the closest floodfills are
-// found although their files have not been loaded.
+// TestSelectFloodfillRouters_DuringLoad verifies that a selection during the load
+// finds the same floodfills as one with all files loaded, also where few are near.
 func TestSelectFloodfillRouters_DuringLoad(t *testing.T) {
-	db := newTestStdNetDB(t)
-	var hashes []common.Hash
-	for range 5 {
-		ri := createTestRouterInfoWithOptions(t, map[string]string{"caps": "XfR", "netId": "2"})
-		hashes = append(hashes, writeRouterInfoFileToNetDB(t, db, *ri))
-	}
-	defer startTestLoad(t, db)()
+	dir := t.TempDir()
+	saveTestRouterInfos(t, dir, "XfR", 12)
+	saveTestRouterInfos(t, dir, "LR", 200)
+	loaded := NewStdNetDB(dir)
+	defer loaded.Stop()
+	require.NoError(t, loaded.loadExistingRouterInfos())
+	require.Equal(t, 212, loaded.Size())
 
-	for _, target := range hashes {
-		got, err := db.SelectFloodfillRouters(target, 1)
+	for i := range 20 {
+		db := NewStdNetDB(dir)
+		defer db.Stop()
+		defer startTestLoad(t, db)()
+		target, count := common.Hash{byte(i * 13), 7}, 1+i%8
+		want, err := loaded.SelectFloodfillRouters(target, count)
 		require.NoError(t, err)
-		require.Len(t, got, 1)
-		hash, err := got[0].IdentHash()
+		got, err := db.SelectFloodfillRouters(target, count)
 		require.NoError(t, err)
-		assert.Equal(t, target, hash)
+		assert.Equal(t, hashesOf(want), hashesOf(got))
+		assert.Less(t, db.Size(), 212, "reads more files than it needs")
 	}
 }
 
@@ -258,9 +269,101 @@ func TestListRouterInfoFiles(t *testing.T) {
 
 	files := db.listRouterInfoFiles()
 	require.Len(t, files, 2)
+	if files[0].path != inRoot {
+		files[0], files[1] = files[1], files[0]
+	}
 	assert.Equal(t, inRoot, files[0].path)
 	assert.True(t, strings.EqualFold(db.SkiplistFile(hash), files[1].path))
 	assert.Equal(t, hash, files[1].hash)
+}
+
+// TestListRouterInfoFiles_RandomOrder verifies that a router does not start with the
+// same RouterInfos every time.
+func TestListRouterInfoFiles_RandomOrder(t *testing.T) {
+	dir := t.TempDir()
+	saveTestRouterInfos(t, dir, "LR", 50)
+	db := NewStdNetDB(dir)
+	defer db.Stop()
+	first, second := db.listRouterInfoFiles(), db.listRouterInfoFiles()
+	assert.ElementsMatch(t, first, second)
+	assert.NotEqual(t, first, second)
+}
+
+// TestLoadRouterInfoFiles_SkipsBrokenFiles verifies that files that cannot be used
+// neither stop the load, before or after the start, nor count as loaded.
+func TestLoadRouterInfoFiles_SkipsBrokenFiles(t *testing.T) {
+	const count = routerInfosToStart + routerInfoLoadWorkers + 50
+	dir := t.TempDir()
+	saveTestRouterInfos(t, dir, "LR", count)
+	db := NewStdNetDB(dir)
+	defer db.Stop()
+	valid := db.listRouterInfoFiles()
+	content, err := os.ReadFile(valid[0].path)
+	require.NoError(t, err)
+	changed := bytes.Clone(content)
+	changed[len(changed)-1] ^= 1
+
+	broken := []routerInfoFile{{path: filepath.Join(dir, "vanished")}, {path: dir}}
+	for name, data := range map[string][]byte{
+		"empty":         nil,
+		"cut off":       content[:len(content)/2],
+		"bad signature": changed,
+		"huge":          bytes.Repeat([]byte{0xff}, 10<<20),
+		"zeros":         make([]byte, 10<<20),
+		"unreadable":    content,
+	} {
+		path := filepath.Join(dir, name)
+		require.NoError(t, os.WriteFile(path, data, 0o600))
+		broken = append(broken, routerInfoFile{path: path})
+	}
+	if os.Geteuid() != 0 {
+		require.NoError(t, os.Chmod(filepath.Join(dir, "unreadable"), 0))
+	} else {
+		require.NoError(t, os.Remove(filepath.Join(dir, "unreadable")))
+	}
+	for i := range broken {
+		broken[i].hash = common.Hash{byte(i), 1}
+	}
+
+	db.loadRouterInfoFiles(slices.Concat(broken, valid, broken))
+	require.NoError(t, db.waitForRouterInfos(context.Background()))
+	assert.Equal(t, count, db.Size())
+}
+
+// TestLoadRouterInfoFiles_EndsRunningLoad verifies that a second load ends the first
+// one, so that Stop has only one to end.
+func TestLoadRouterInfoFiles_EndsRunningLoad(t *testing.T) {
+	db := newTestStdNetDB(t)
+	first := newRouterInfoLoad(context.Background(), nil)
+	db.riLoad.Store(first)
+	go func() {
+		<-first.ctx.Done()
+		close(first.done)
+	}()
+	db.loadRouterInfoFiles(nil)
+	assert.Error(t, first.ctx.Err())
+	first.cancel()
+}
+
+// TestWaitForRouterInfos_WaitsForNextLoad verifies that the end of a load that was
+// replaced by another one is not taken for the end of loading.
+func TestWaitForRouterInfos_WaitsForNextLoad(t *testing.T) {
+	db := newTestStdNetDB(t)
+	first := newRouterInfoLoad(context.Background(), nil)
+	close(first.done)
+	db.riLoad.Store(first)
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	var waited error
+	done := make(chan struct{})
+	go func() {
+		waited = db.waitForRouterInfos(ctx)
+		close(done)
+	}()
+	time.Sleep(10 * time.Millisecond)
+	defer startTestLoad(t, db)()
+	<-done
+	assert.Error(t, waited)
 }
 
 // TestRouterInfosCanBeSelected verifies that the selections find a RouterInfo from a
