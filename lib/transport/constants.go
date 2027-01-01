@@ -27,16 +27,20 @@ const (
 	tunnelMessageSize = config.BytesPerKiB
 
 	// defaultInboundRateLimit is how many tunnel messages per second one peer may
-	// deliver: enough to fill the default bandwidth limit alone.
-	defaultInboundRateLimit = config.DefaultMaxBandwidthBytesPerSec / tunnelMessageSize
+	// deliver, about 4 MiB/s. Relaying them takes a quarter of one core.
+	defaultInboundRateLimit = 4096
 
 	// defaultInboundRateBurst is two seconds' worth.
 	defaultInboundRateBurst = 2 * defaultInboundRateLimit
 
 	// inboundCostOther is what a message outside a tunnel counts for. Build
-	// requests and netDb messages take at least four times the CPU of relaying a
+	// requests and netDb messages take about 16 times the CPU of relaying a
 	// tunnel message, so a peer may send 256 of them per second.
-	inboundCostOther = 4
+	inboundCostOther = 16
+
+	// maxInboundHold is how long a peer may stay over its limit. The backlog of
+	// an outage takes seconds.
+	maxInboundHold = time.Minute
 )
 
 // ──────────────────────────────────────────────────────────────────────────────

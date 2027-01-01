@@ -679,7 +679,10 @@ func (s *NTCP2Session) processNextInboundMessageFromBlocks(unframer *BlockUnfram
 	}
 
 	// While this waits nothing is read, so TCP slows the peer down.
-	if s.WaitInbound(msg) != nil {
+	if err := s.WaitInbound(msg); err != nil {
+		if errors.Is(err, transport.ErrInboundFlood) {
+			s.setError(err)
+		}
 		return false
 	}
 

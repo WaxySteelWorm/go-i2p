@@ -3,6 +3,7 @@ package ssu2
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -942,6 +943,10 @@ func (s *SSU2Session) dispatchReceived(frame []byte) error {
 	// While this waits, go-noise still answers the peer and drops what no longer
 	// fits in its queue.
 	if err := s.WaitInbound(msg); err != nil {
+		if errors.Is(err, transport.ErrInboundFlood) {
+			s.Logger().WithError(err).Warn("Closing session")
+			s.requestClose()
+		}
 		return err
 	}
 	return s.deliverMessage(msg)

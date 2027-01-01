@@ -2,7 +2,10 @@ package transport
 
 import (
 	"context"
+	"runtime"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-i2p/go-i2p/lib/i2np"
@@ -51,4 +54,48 @@ func TestWaitInbound_EndsWhenSessionCloses(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("still waiting after the session closed")
 	}
+}
+
+// TestWaitInbound_EndsFlood verifies that a peer that never stays under its limit
+// is given up, and that one with a backlog is not.
+func TestWaitInbound_EndsFlood(t *testing.T) {
+	msg := i2np.NewBaseI2NPMessage(i2np.I2NPMessageTypeDatabaseStore)
+	backlog := (defaultInboundRateBurst + 40*defaultInboundRateLimit) / inboundCostOther
+	for name, tc := range map[string]struct {
+		pause time.Duration // after each backlog
+		want  error
+	}{
+		"flood":    {0, ErrInboundFlood},
+		"backlogs": {2 * time.Second, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				sc := NewSessionCore(t.Context(), logger.WithField("test", "flood"))
+				start := time.Now()
+				var err error
+				for i := 1; i <= 3*backlog && err == nil; i++ {
+					err = sc.WaitInbound(msg)
+					if i%backlog == 0 {
+						time.Sleep(tc.pause)
+					}
+				}
+				assert.Equal(t, tc.want, err)
+				assert.Greater(t, time.Since(start), maxInboundHold)
+			})
+		})
+	}
+}
+
+// TestWaitInbound_LetsOthersRun verifies that a busy peer does not keep the core
+// from other sessions between two messages.
+func TestWaitInbound_LetsOthersRun(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	sc := NewSessionCore(t.Context(), logger.WithField("test", "others"))
+	var ran atomic.Bool
+	go ran.Store(true)
+	msg := i2np.NewBaseI2NPMessage(i2np.I2NPMessageTypeData)
+	for i := 0; i < 100 && !ran.Load(); i++ {
+		assert.NoError(t, sc.WaitInbound(msg))
+	}
+	assert.True(t, ran.Load())
 }
