@@ -61,8 +61,8 @@ func TestHandshakeAdmission_GlobalCapBoundsConcurrentHandshakes(t *testing.T) {
 // the per-source bound can be what refuses.
 func TestHandshakeAdmission_PerSourceCapStopsOneHostConsumingBudget(t *testing.T) {
 	a := newHandshakeAdmission()
-	const global = 100
 	const perSource = 4
+	const global = 2 * perSource
 
 	host := net.ParseIP("198.51.100.7")
 	releases := make([]func(), 0, perSource)
@@ -115,26 +115,77 @@ func TestHandshakeAdmission_SourceKeyIgnoresPortAndUnwrapsNTCP2Addr(t *testing.T
 	assert.Empty(t, handshakeSourceKey(nil), "a nil address must not panic")
 }
 
-// TestHandshakeSourceKey_AcceptedConnections keys the addresses a real listener
-// reports, which carry more wrappers than a hand-built address.
+// TestHandshakeAdmission_SharedAddressMayUseFreeHalf lets routers behind one
+// address go over their share until half of the budget is in use.
+func TestHandshakeAdmission_SharedAddressMayUseFreeHalf(t *testing.T) {
+	const global, perSource = 8, 2
+	a := newHandshakeAdmission()
+	shared := &net.TCPAddr{IP: net.ParseIP("198.51.100.7"), Port: 5000}
+	other := &net.TCPAddr{IP: net.ParseIP("198.51.100.8"), Port: 5000}
+
+	for i := 0; i < global/2; i++ {
+		_, err := a.admit(shared, global, perSource)
+		require.NoError(t, err, "handshake %d is within the free half", i)
+	}
+	_, err := a.admit(shared, global, perSource)
+	assert.ErrorIs(t, err, errAdmissionSourceFull)
+
+	for i := 0; i < perSource; i++ {
+		_, err := a.admit(other, global, perSource)
+		require.NoError(t, err, "another source must still get its share")
+	}
+	_, err = a.admit(other, global, perSource)
+	assert.ErrorIs(t, err, errAdmissionSourceFull)
+}
+
+// fixedRemoteListener accepts real TCP connections and reports ip as their
+// source, so that tests on loopback can stand in for a public address.
+type fixedRemoteListener struct {
+	net.Listener
+	ip net.IP
+}
+
+type fixedRemoteConn struct {
+	net.Conn
+	ip net.IP
+}
+
+func (l *fixedRemoteListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return &fixedRemoteConn{Conn: conn, ip: l.ip}, nil
+}
+
+func (c *fixedRemoteConn) RemoteAddr() net.Addr {
+	return &net.TCPAddr{IP: c.ip, Port: c.Conn.RemoteAddr().(*net.TCPAddr).Port}
+}
+
+func listenWithRemote(t *testing.T, cfg *ntcp2.Config, ip string) *ntcp2.Listener {
+	t.Helper()
+	tcpLn, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	ln, err := ntcp2.NewNTCP2Listener(&fixedRemoteListener{Listener: tcpLn, ip: net.ParseIP(ip)}, cfg)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+	return ln
+}
+
+// TestHandshakeSourceKey_AcceptedConnections keys the addresses of accepted
+// connections, which carry more wrappers than a hand-built address.
 func TestHandshakeSourceKey_AcceptedConnections(t *testing.T) {
-	for _, tc := range []struct{ name, listen, dialHost, want string }{
-		{"IPv4", "127.0.0.1:0", "127.0.0.1", "127.0.0.1"},
-		{"IPv4 on a dual-stack listener", "[::]:0", "127.0.0.1", "127.0.0.1"},
-		{"IPv6", "[::1]:0", "::1", "::1"},
+	for _, tc := range []struct{ name, remote, want string }{
+		{"IPv4", "203.0.113.9", "203.0.113.9"},
+		{"IPv4 on a dual-stack listener", "::ffff:203.0.113.9", "203.0.113.9"},
+		{"IPv6", "2001:db8::9", "2001:db8::9"},
+		{"loopback", "127.0.0.1", ""},
+		{"private IPv4", "172.17.0.1", ""},
+		{"private IPv6", "fd00::1", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			tcpLn, err := net.Listen("tcp", tc.listen)
-			if err != nil {
-				t.Skipf("cannot listen on %s: %v", tc.listen, err)
-			}
-			ln, err := ntcp2.NewNTCP2Listener(tcpLn, newNTCP2TestKeyPair(t).responderConfig)
-			require.NoError(t, err)
-			defer ln.Close()
-
-			_, port, err := net.SplitHostPort(tcpLn.Addr().String())
-			require.NoError(t, err)
-			client, err := net.Dial("tcp", net.JoinHostPort(tc.dialHost, port))
+			ln := listenWithRemote(t, newNTCP2TestKeyPair(t).responderConfig, tc.remote)
+			client, err := net.Dial("tcp", ln.Underlying().Addr().String())
 			require.NoError(t, err)
 			defer client.Close()
 			conn, err := ln.Accept()
@@ -152,11 +203,14 @@ func TestAccept_PerSourceLimitAppliesToRealConnections(t *testing.T) {
 	const perSource, surplus = 2, 3
 
 	transport := newNTCP2PeerPair(t).a
-	setAdmissionLimits(t, transport, 64, perSource)
+	setAdmissionLimits(t, transport, 2*perSource, perSource)
+	require.NoError(t, transport.listener.Close())
+	ln := listenWithRemote(t, transport.config.Load().Config, "203.0.113.9")
+	transport.listener = ln
 	go func() { _, _ = transport.Accept() }()
 
 	for i := 0; i < perSource+surplus; i++ {
-		client, err := net.Dial("tcp", transport.Addr().String())
+		client, err := net.Dial("tcp", ln.Underlying().Addr().String())
 		require.NoError(t, err)
 		defer client.Close()
 	}
@@ -165,7 +219,6 @@ func TestAccept_PerSourceLimitAppliesToRealConnections(t *testing.T) {
 		return transport.metrics.handshakeRefusedSource.Load() == surplus
 	}, 10*time.Second, 10*time.Millisecond, "connections above the per-source limit must be refused")
 	assert.EqualValues(t, perSource, transport.admission.current())
-	assert.Equal(t, perSource, transport.admission.sourceCount(&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)}))
 }
 
 // TestAdmitInboundHandshake_RefusedConnectionClosesWithoutHandshake is the

@@ -48,7 +48,8 @@ type Config struct {
 	MaxInflightHandshakes int
 	// MaxHandshakesPerSource bounds how many of those concurrent handshakes may
 	// come from one source IP. Zero selects [DefaultMaxHandshakesPerSource]; a
-	// negative value disables the per-source bound.
+	// negative value disables the per-source bound. It applies once half of
+	// MaxInflightHandshakes is in use, and not to private or loopback addresses.
 	MaxHandshakesPerSource int
 	// ConnectionTimeout bounds the TCP connect phase of an outbound handshake.
 	// Zero selects the built-in default (tcpDialTimeout). A shorter value frees

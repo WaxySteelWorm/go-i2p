@@ -180,9 +180,11 @@ already succeeded.
 
 DefaultMaxInflightHandshakes caps how many inbound handshakes may run at once
 transport-wide; DefaultMaxHandshakesPerSource caps how many of those may come
-from one source IP, so a single host cannot spend the whole budget. Connections
-beyond either bound are closed at accept time, before a handshake window, a junk
-read, or a probing-resistance delay is spent on them.
+from one source IP, so a single host cannot spend the whole budget. The
+per-source cap applies once half of the budget is in use, and not to private or
+loopback addresses. Connections beyond either bound are closed at accept time,
+before a handshake window, a junk read, or a probing-resistance delay is spent on
+them.
 
 Both are configuration ([Config.MaxInflightHandshakes],
 [Config.MaxHandshakesPerSource]): zero selects the default and a negative value
