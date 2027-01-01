@@ -27,8 +27,14 @@ func (r *Router) Start() error {
 // router is up. It then stops what was already started and returns
 // ErrStartInterrupted. Once it has returned nil, ctx has no effect.
 func (r *Router) StartWithContext(ctx context.Context) error {
-	if ctx.Err() != nil {
-		return ErrStartInterrupted
+	if r.IsRunning() {
+		logAlreadyRunning()
+		return nil
+	}
+	r.startMux.Lock()
+	defer r.startMux.Unlock()
+	if err := r.awaitPreviousRun(ctx); err != nil {
+		return err
 	}
 	r.runMux.Lock()
 
@@ -39,17 +45,13 @@ func (r *Router) StartWithContext(ctx context.Context) error {
 
 	if r.running {
 		r.runMux.Unlock()
-		log.WithFields(logger.Fields{
-			"at":     "(Router) Start",
-			"phase":  "startup",
-			"reason": "router is already running",
-			"state":  "running",
-		}).Warn("attempted to start already running router")
+		logAlreadyRunning()
 		return nil
 	}
 
 	r.markRunning()
 	r.armStoppedChannel()
+	r.runEnded = make(chan struct{})
 	log.WithField("at", "Start").Debug("step 2/6: initializing lifecycle context")
 	r.initializeLifecycleContext()
 	log.WithField("at", "Start").Debug("step 3/6: initializing bandwidth tracker")
@@ -65,6 +67,42 @@ func (r *Router) StartWithContext(ctx context.Context) error {
 	r.runMux.Unlock()
 
 	return r.awaitStartupResult(ctx)
+}
+
+func logAlreadyRunning() {
+	log.WithFields(logger.Fields{
+		"at":     "(Router) Start",
+		"phase":  "startup",
+		"reason": "router is already running",
+		"state":  "running",
+	}).Warn("attempted to start already running router")
+}
+
+// previousRunTimeout is longer than the accept loop takes to notice a stop.
+const previousRunTimeout = 10 * time.Second
+
+// awaitPreviousRun waits until an earlier run that was stopped has ended.
+func (r *Router) awaitPreviousRun(ctx context.Context) error {
+	if ctx.Err() != nil {
+		return ErrStartInterrupted
+	}
+	r.runMux.RLock()
+	running, ended := r.running, r.runEnded
+	r.runMux.RUnlock()
+	if running || ended == nil {
+		return nil
+	}
+
+	timer := time.NewTimer(previousRunTimeout)
+	defer timer.Stop()
+	select {
+	case <-ended:
+		return nil
+	case <-ctx.Done():
+		return ErrStartInterrupted
+	case <-timer.C:
+		return oops.Errorf("the router is still stopping")
+	}
 }
 
 // validateSubsystems checks that CreateRouter has fully initialized the router.
@@ -189,6 +227,8 @@ func (r *Router) awaitStartupResult(ctx context.Context) error {
 // Stop is already doing that, it waits for it.
 func (r *Router) abortStart() {
 	stopped := r.Stopped()
+	r.cancelRouterContext()
+	<-r.startupDone
 	ctx, cancel := context.WithTimeout(context.Background(), startAbortJoinTimeout)
 	defer cancel()
 	if err := r.StopWithContext(ctx); err != nil {

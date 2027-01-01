@@ -41,7 +41,7 @@ func (r *Router) runMainLoop() {
 
 	for {
 		select {
-		case <-r.closeChnl:
+		case <-r.closeSignal():
 			log.WithFields(logger.Fields{"at": "runMainLoop"}).Debug("Router received close signal in mainloop")
 			return
 		case <-r.ctx.Done():

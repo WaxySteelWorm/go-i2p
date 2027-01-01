@@ -68,7 +68,6 @@ func TestStart_InterruptedByStop(t *testing.T) {
 			for range 2 {
 				started := async(e.Start)
 				<-slow.starting
-				assert.False(t, e.IsRunning())
 				assert.Error(t, e.Close(), "Close needs a Stop first")
 				assert.Error(t, e.Start(), "only one start at a time")
 				waited := async(func() error { e.Wait(); return nil })
@@ -85,6 +84,26 @@ func TestStart_InterruptedByStop(t *testing.T) {
 			assert.True(t, slow.closeCalled)
 		})
 	}
+}
+
+// A signal handler that only stops a running router must not miss one that is
+// still starting.
+func TestIsRunning_WaitsForStart(t *testing.T) {
+	slow := newSlowRouter()
+	e, err := NewStandardEmbeddedRouterWith(slow, embeddedStopTestConfig())
+	require.NoError(t, err)
+	started := async(e.Start)
+	<-slow.starting
+
+	asked := async(func() error { e.IsRunning(); return nil })
+	select {
+	case <-asked:
+		assert.Fail(t, "IsRunning answered before the start was over")
+	case <-time.After(50 * time.Millisecond):
+	}
+	assert.NoError(t, e.Stop())
+	assert.ErrorIs(t, requireSoon(t, started, "Start"), router.ErrStartInterrupted)
+	assert.NoError(t, requireSoon(t, asked, "IsRunning"))
 }
 
 func TestRun_InterruptedDuringStart(t *testing.T) {

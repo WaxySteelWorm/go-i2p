@@ -59,6 +59,7 @@ func TestRouterStart_InterruptedDuringReseed(t *testing.T) {
 			go func() { started <- r.StartWithContext(ctx) }()
 			require.Eventually(t, r.IsReseeding, 10*time.Second, time.Millisecond)
 
+			assert.NoError(t, r.Start(), "a second start neither waits nor starts again")
 			tc.stop(r, cancel)
 			assert.ErrorIs(t, requireStartResult(t, started), ErrStartInterrupted)
 			assert.False(t, r.IsRunning())

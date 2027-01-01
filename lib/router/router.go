@@ -182,6 +182,13 @@ type Router struct {
 	// after success or failure. Stop waits for it, so that nothing is started
 	// behind its back. Protected by runMux (Lock 1).
 	startupDone chan struct{}
+	// runEnded is closed once the goroutines of a stopped run have ended. The
+	// next Start waits for it, as they would go on in the new run otherwise.
+	// Protected by runMux (Lock 1).
+	runEnded chan struct{}
+	// startMux allows one Start at a time, so that one that was interrupted
+	// cannot stop the run of the next. Taken before runMux, never by Stop.
+	startMux sync.Mutex
 }
 
 // CreateRouter creates a router with the provided configuration.

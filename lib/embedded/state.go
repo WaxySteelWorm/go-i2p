@@ -282,10 +282,17 @@ func (e *StandardEmbeddedRouter) observeRouterStop(routerStopped <-chan struct{}
 }
 
 // IsRunning returns true if the router has been started and has not yet been stopped.
+// It waits for a Start that is under way, so that a signal handler that only
+// stops a running router does not miss one that is about to run.
 func (e *StandardEmbeddedRouter) IsRunning() bool {
 	e.mu.RLock()
-	defer e.mu.RUnlock()
-	return e.running
+	attempt, running := e.starting, e.running
+	e.mu.RUnlock()
+	if attempt == nil {
+		return running
+	}
+	<-attempt.finished
+	return e.IsRunning()
 }
 
 // IsConfigured returns true if the router has been configured.

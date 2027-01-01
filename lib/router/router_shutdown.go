@@ -112,10 +112,39 @@ func (r *Router) cancelRouterContext() {
 	}
 }
 
-// awaitStartupEnd blocks until the mainloop starts no further subsystems.
-func awaitStartupEnd(startupDone <-chan struct{}) {
-	if startupDone != nil {
-		<-startupDone
+// awaitStartupEnd blocks until the mainloop starts no further subsystems, or
+// until ctx ends. It reports whether the start is over.
+func awaitStartupEnd(ctx context.Context, startupDone <-chan struct{}) bool {
+	if startupDone == nil {
+		return true
+	}
+	select {
+	case <-startupDone:
+		return true
+	case <-ctx.Done():
+	}
+	select {
+	case <-startupDone:
+		return true
+	default:
+		return false
+	}
+}
+
+// stopAfterStartup stops a run once its start, which still hangs, is over.
+// Before that it could start more subsystems.
+func (r *Router) stopAfterStartup(startupDone <-chan struct{}, runEnded chan struct{}) {
+	<-startupDone
+	r.stopAllSubsystems()
+	r.signalStopped()
+	r.joinRun(runEnded)
+}
+
+// joinRun waits for the goroutines of the run and then closes ended.
+func (r *Router) joinRun(ended chan struct{}) {
+	r.wg.Wait()
+	if ended != nil {
+		close(ended)
 	}
 }
 
@@ -138,11 +167,11 @@ func (r *Router) Stop() {
 	}
 
 	r.running = false
-	startupDone := r.startupDone
+	startupDone, runEnded := r.startupDone, r.runEnded
 	r.runMux.Unlock()
 
 	r.cancelRouterContext()
-	awaitStartupEnd(startupDone)
+	awaitStartupEnd(context.Background(), startupDone)
 	r.stopAllSubsystems()
 
 	// Notify supervisors that the stop is underway and its subsystems are down,
@@ -156,7 +185,7 @@ func (r *Router) Stop() {
 	r.signalStopped()
 
 	logShutdownStep(3, "waiting for goroutines to complete", "waiting for router goroutines to finish")
-	r.wg.Wait()
+	r.joinRun(runEnded)
 	log.WithFields(logger.Fields{
 		"at":     "(Router) Stop",
 		"phase":  "shutdown",
@@ -168,7 +197,8 @@ func (r *Router) Stop() {
 // StopWithContext initiates router shutdown like Stop, but respects the
 // provided context for cancellation. If the context is cancelled before
 // all goroutines finish, the method returns the context error. This allows
-// HardStop to bound the time spent waiting for graceful shutdown.
+// HardStop to bound the time spent waiting for graceful shutdown. If the router
+// is still starting by then, it is stopped in the background once it has started.
 func (r *Router) StopWithContext(ctx context.Context) error {
 	log.WithFields(logger.Fields{
 		"at":     "(Router) Stop",
@@ -183,11 +213,14 @@ func (r *Router) StopWithContext(ctx context.Context) error {
 	}
 
 	r.running = false
-	startupDone := r.startupDone
+	startupDone, runEnded := r.startupDone, r.runEnded
 	r.runMux.Unlock()
 
 	r.cancelRouterContext()
-	awaitStartupEnd(startupDone)
+	if !awaitStartupEnd(ctx, startupDone) {
+		go r.stopAfterStartup(startupDone, runEnded)
+		return ctx.Err()
+	}
 	r.stopAllSubsystems()
 
 	// Signal before the join for the same reason as Stop(): the supervisor can
@@ -201,7 +234,7 @@ func (r *Router) StopWithContext(ctx context.Context) error {
 
 	done := make(chan struct{})
 	go func() {
-		r.wg.Wait()
+		r.joinRun(runEnded)
 		close(done)
 	}()
 
@@ -280,15 +313,23 @@ func (r *Router) stopI2CPServer() {
 	}
 }
 
+// closeSignal returns the close channel, or nil after Close.
+func (r *Router) closeSignal() chan bool {
+	r.runMux.RLock()
+	defer r.runMux.RUnlock()
+	return r.closeChnl
+}
+
 // sendCloseSignal sends the close signal to the router channel without blocking.
 // It uses a non-blocking send to prevent deadlocks if the channel is full or already signaled.
 func (r *Router) sendCloseSignal() {
-	if r.closeChnl == nil {
+	closeChnl := r.closeSignal()
+	if closeChnl == nil {
 		log.WithFields(logger.Fields{"at": "sendCloseSignal"}).Debug("close channel already finalized, skipping send")
 		return
 	}
 	select {
-	case r.closeChnl <- true:
+	case closeChnl <- true:
 		log.WithFields(logger.Fields{"at": "sendCloseSignal"}).Debug("Router stop signal sent")
 	default:
 		log.WithFields(logger.Fields{"at": "sendCloseSignal"}).Debug("Router stop signal already sent or channel full")
@@ -331,7 +372,8 @@ func (r *Router) Close() error {
 	return closeErr
 }
 
-// ensureStopped stops the router if it is still running.
+// ensureStopped stops the router if it is still running. If another caller is
+// stopping it, it waits until the subsystems are down.
 func (r *Router) ensureStopped() {
 	r.runMux.RLock()
 	isRunning := r.running
@@ -345,6 +387,9 @@ func (r *Router) ensureStopped() {
 			"reason": "router still running, calling Stop() first",
 		}).Debug("stopping router before close")
 		r.Stop()
+	}
+	if stopped := r.Stopped(); stopped != nil {
+		<-stopped
 	}
 }
 
@@ -460,6 +505,8 @@ func (r *Router) clearRoutingComponents() {
 // finalizeCloseChannel closes the router's close channel to signal complete finalization.
 func (r *Router) finalizeCloseChannel() {
 	r.closeOnce.Do(func() {
+		r.runMux.Lock()
+		defer r.runMux.Unlock()
 		if r.closeChnl != nil {
 			// Do NOT close the channel here — closing races with
 			// sendCloseSignal() which may still be sending. Just
