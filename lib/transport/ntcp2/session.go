@@ -427,10 +427,10 @@ func (s *NTCP2Session) discardRemainingMessages() {
 	s.SessionCore.DiscardRemaining()
 }
 
-// maxCombinedFrame limits the frames made of several messages to about five
-// tunnel messages, like in Java I2P. A peer has to receive a whole frame before
-// it can use the first message, so the spec advises "a few KB" (ntcp2.rst:1394).
-const maxCombinedFrame = 5 * tunnelDataBlockSize
+// maxCombinedFrame limits the frames made of several messages to two tunnel
+// messages. A peer has to receive a whole frame before it can use the first
+// message, so larger frames arrive later on slow links and after packet loss.
+const maxCombinedFrame = 2 * tunnelDataBlockSize
 
 // tunnelDataBlockSize is the size of the most common block, a tunnel message.
 const tunnelDataBlockSize = blockHeaderSize + i2np.ShortI2NPHeaderSize + 4 + i2np.TunnelDataPayloadSize

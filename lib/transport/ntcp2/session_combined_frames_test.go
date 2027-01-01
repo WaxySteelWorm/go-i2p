@@ -86,18 +86,18 @@ func TestSendWorker_CombinesWaitingMessages(t *testing.T) {
 	conn := newSlowConn()
 	session := sendWaiting(t, conn,
 		tunnelData,
-		tunnelData, tunnelData, tunnelData, tunnelData, tunnelData,
+		tunnelData, tunnelData, tunnelData, tunnelData,
 		tunnelData, 100, 20000,
 		100, ntcp2SpecMaxFrameSize, 100)
 
 	sent := func() uint64 { n, _ := session.GetTrafficStats(); return n }
-	waitUntil(t, 5*time.Second, "all messages are sent", func() bool { return sent() >= 11 })
+	waitUntil(t, 5*time.Second, "all messages are sent", func() bool { return sent() >= 10 })
 	assert.Zero(t, session.SendQueueSize())
 	ids, size := conn.sent(t)
-	assert.Equal(t, [][]int{{1}, {2, 3, 4, 5, 6}, {7, 8}, {9}, {10, 12}}, ids)
+	assert.Equal(t, [][]int{{1}, {2, 3}, {4, 5}, {6, 7}, {8}, {9, 11}}, ids)
 	bytesSent, _ := session.GetBandwidthStats()
 	assert.EqualValues(t, size, bytesSent)
-	assert.EqualValues(t, 11, sent())
+	assert.EqualValues(t, 10, sent())
 	assert.EqualValues(t, 1, session.DroppedMessages(), "only the message too large for a frame")
 }
 
