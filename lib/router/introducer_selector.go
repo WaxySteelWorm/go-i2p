@@ -48,7 +48,7 @@ func (r *Router) runIntroducerSelector() {
 		select {
 		case <-r.ctx.Done():
 			return
-		case <-r.closeChnl:
+		case <-r.closeSignal():
 			return
 		case <-t.C:
 			r.refreshIntroducers()
