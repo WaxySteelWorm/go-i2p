@@ -118,6 +118,7 @@ type Publisher struct {
 	verifyTimeout            time.Duration
 	sendAttemptTimeout       time.Duration
 	ackTimeout               time.Duration // how long to wait for a floodfill DeliveryStatus ACK
+	leaseSetAckTimeout       time.Duration // the same for a LeaseSet, before the next floodfills get it
 	routerInfoPublishSuccess atomic.Uint64
 	routerInfoPublishFail    atomic.Uint64
 	// routerInfoPublishDirectNoAck counts publications accepted on a direct reply
@@ -144,6 +145,11 @@ type Publisher struct {
 	// own RouterInfo has propagated to the floodfill. Publication on a direct
 	// route therefore treats the ack as best-effort rather than mandatory.
 	directReplyTokens sync.Map // map[uint32]time.Time
+
+	// latestStores holds the number of the latest store of each of our LeaseSets,
+	// so that an older one is no longer repeated.
+	latestStores sync.Map // map[common.Hash]uint64
+	storeCount   atomic.Uint64
 }
 
 type publisherLoopSpec struct {
@@ -203,6 +209,7 @@ func NewPublisher(db NetworkDatabase, pool *tunnel.Pool, transport SessionProvid
 		verifyTimeout:      publisherVerifyTimeout,
 		sendAttemptTimeout: publisherSendAttemptTimeout,
 		ackTimeout:         publisherAckTimeout,
+		leaseSetAckTimeout: publisherLeaseSetAckTimeout,
 	}
 }
 
@@ -493,14 +500,61 @@ func (p *Publisher) publishLeaseSetEntry(lsEntry LeaseSetEntry) error {
 		return oops.Errorf("failed to serialize LeaseSet: %w", err)
 	}
 
-	// Select closest floodfill routers
-	floodfills, err := p.selectFloodfillsForPublishing(lsEntry.Hash)
+	return p.storeLeaseSet(lsEntry.Hash, lsBytes, storeType)
+}
+
+// storeLeaseSet sends a LeaseSet to the floodfills closest to it. If it is ours
+// and none of them acknowledges it, the next closest ones get it as well.
+func (p *Publisher) storeLeaseSet(hash common.Hash, data []byte, dataType byte) error {
+	own, candidates := p.db.IsOwnLeaseSet(hash), p.floodfillCount
+	if own {
+		candidates = leaseSetStoreCandidates
+	}
+	floodfills, err := p.selectClosestForPublishing(hash, candidates)
 	if err != nil {
 		return oops.Errorf("failed to select floodfills: %w", err)
 	}
+	if !own {
+		return p.sendDatabaseStoreMessages(hash, data, dataType, floodfills)
+	}
 
-	// Send DatabaseStore message to each selected floodfill with the correct store type
-	return p.sendDatabaseStoreMessages(lsEntry.Hash, lsBytes, storeType, floodfills)
+	floodfills = floodfills[:min(maxLeaseSetStoreRounds*p.floodfillCount, len(floodfills))]
+	first := min(p.floodfillCount, len(floodfills))
+	store := p.storeCount.Add(1)
+	p.latestStores.Store(hash, store)
+	tokens, err := p.sendDatabaseStoreMessagesWithMinSuccess(hash, data, dataType, floodfills[:first], 1)
+	if errors.Is(err, errNoReplyTokens) {
+		// Sent, but without a tunnel for the answers.
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	safeGo("repeatUntilAcked", func() {
+		p.repeatUntilAcked(hash, data, dataType, store, tokens, floodfills[first:])
+	})
+	return nil
+}
+
+// repeatUntilAcked sends a LeaseSet to more floodfills, a few at a time, until
+// one acknowledges it or a newer store of it has begun.
+func (p *Publisher) repeatUntilAcked(hash common.Hash, data []byte, dataType byte, store uint64, tokens []uint32, floodfills []router_info.RouterInfo) {
+	defer p.latestStores.CompareAndDelete(hash, store)
+	for len(floodfills) > 0 {
+		if acked, _ := p.waitForPublishAckTokens(tokens, p.leaseSetAckTimeout); acked {
+			return
+		}
+		if latest, _ := p.latestStores.Load(hash); latest != store || p.ctx.Err() != nil {
+			return
+		}
+		n := min(p.floodfillCount, len(floodfills))
+		more, err := p.sendDatabaseStoreMessagesWithMinSuccess(hash, data, dataType, floodfills[:n], 1)
+		if err != nil {
+			log.WithError(err).WithField("hash", logutil.HashPrefixPlain(hash)).Debug("Failed to repeat a LeaseSet store")
+		}
+		tokens = append(tokens, more...)
+		floodfills = floodfills[n:]
+	}
 }
 
 // PublishLeaseSet publishes raw LeaseSet bytes to floodfill routers.
@@ -535,15 +589,9 @@ func (p *Publisher) PublishLeaseSet(hash common.Hash, leaseSetData []byte) error
 		// Log the error but continue with network publication (best-effort pattern)
 	}
 
-	// Select closest floodfill routers
-	floodfills, err := p.selectFloodfillsForPublishing(hash)
-	if err != nil {
-		return oops.Errorf("failed to select floodfills: %w", err)
-	}
-
 	// Assume LeaseSet2 (dataType=3) for I2CP published content
 	// This ensures consistent tunnel-anonymous publishing via the I2P network
-	return p.sendDatabaseStoreMessages(hash, leaseSetData, i2np.DatabaseStoreTypeLeaseSet2, floodfills)
+	return p.storeLeaseSet(hash, leaseSetData, i2np.DatabaseStoreTypeLeaseSet2)
 }
 
 // PublishRouterInfo publishes a specific RouterInfo to floodfill routers.
@@ -662,6 +710,8 @@ func (p *Publisher) PublishRouterInfo(ri router_info.RouterInfo) error {
 	return oops.Errorf("floodfill did not acknowledge RouterInfo DatabaseStore within %s (DSM sent but no ACK received)", p.ackTimeout)
 }
 
+var errNoReplyTokens = errors.New("floodfill send succeeded but no reply tokens were produced")
+
 // sendDatabaseStoreMessagesWithMinSuccess sends DatabaseStore messages to floodfills
 // and returns the reply tokens from successful sends. It fails if successful sends
 // are below minSuccess.
@@ -721,7 +771,7 @@ func (p *Publisher) sendDatabaseStoreMessagesWithMinSuccess(hash common.Hash, da
 	}
 
 	if len(ackTokens) == 0 {
-		return nil, oops.Errorf("floodfill send succeeded but no reply tokens were produced")
+		return nil, errNoReplyTokens
 	}
 
 	return ackTokens, nil
@@ -866,6 +916,11 @@ func (p *Publisher) verifyRouterInfoRetrievable(target common.Hash, floodfills [
 // Per the I2P spec the DHT key used for peer selection is the routing key,
 // not the raw hash: routing_key = SHA256(hash || yyyyMMdd_UTC).
 func (p *Publisher) selectFloodfillsForPublishing(hash common.Hash) ([]router_info.RouterInfo, error) {
+	return p.selectClosestForPublishing(hash, p.floodfillCount)
+}
+
+// selectClosestForPublishing returns the suitable ones of the count closest floodfills.
+func (p *Publisher) selectClosestForPublishing(hash common.Hash, count int) ([]router_info.RouterInfo, error) {
 	p.fieldMu.RLock()
 	forcedHash := p.forceTargetHash
 	resolver := p.forceTargetResolver
@@ -915,7 +970,7 @@ func (p *Publisher) selectFloodfillsForPublishing(hash common.Hash) ([]router_in
 		}
 	}
 
-	floodfills, err := p.db.SelectFloodfillRouters(RoutingKey(hash, time.Now()), p.floodfillCount)
+	floodfills, err := p.db.SelectFloodfillRouters(RoutingKey(hash, time.Now()), count)
 	if err != nil {
 		log.WithError(err).Error("Failed to select floodfill routers")
 		return nil, err
@@ -1164,6 +1219,10 @@ func (p *Publisher) sendDatabaseStoreThroughTunnel(selectedTunnel *tunnel.Tunnel
 	if err != nil {
 		return 0, err
 	}
+	replyToken := uint32(0)
+	if dbStore, ok := dbStoreMsg.(*i2np.DatabaseStore); ok {
+		replyToken = binary.BigEndian.Uint32(dbStore.ReplyToken[:])
+	}
 	dbStoreBytes, err := dbStoreMsg.MarshalBinary()
 	if err != nil {
 		return 0, oops.Errorf("failed to marshal DatabaseStore I2NP message: %w", err)
@@ -1203,7 +1262,7 @@ func (p *Publisher) sendDatabaseStoreThroughTunnel(selectedTunnel *tunnel.Tunnel
 		"record_count":   len(records),
 	}).Debug("DatabaseStore encapsulated and sent to tunnel gateway")
 
-	return 0, nil
+	return replyToken, nil
 }
 
 // sendTunnelRecordToGateway wraps one 1028-byte layered tunnel record in a

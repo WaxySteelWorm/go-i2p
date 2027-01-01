@@ -360,6 +360,18 @@ const (
 	// acknowledgement of a stored entry.
 	publisherAckTimeout = 20 * time.Second
 
+	// publisherLeaseSetAckTimeout is how long the floodfills sent a LeaseSet may
+	// take to acknowledge it. Nine in ten answers arrive within 3 seconds.
+	publisherLeaseSetAckTimeout = 5 * time.Second
+
+	// maxLeaseSetStoreRounds bounds the floodfills that get a LeaseSet nobody
+	// acknowledges, in rounds of defaultFloodfillPeers.
+	maxLeaseSetStoreRounds = 3
+
+	// leaseSetStoreCandidates is how many of the closest floodfills are looked at
+	// for a LeaseSet. Most of them can be unsuitable when our NetDB is old.
+	leaseSetStoreCandidates = 50
+
 	// replyTokenMaxAge is how long a DatabaseStore reply token may stay pending
 	// before the stale-token sweep retires it. Set above the publish interval
 	// so an ack that arrives after a slow retry is still attributable, but well
